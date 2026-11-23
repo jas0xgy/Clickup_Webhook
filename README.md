@@ -59,11 +59,14 @@ Cloudflare Tunnel can provide a public HTTPS address:
 cloudflared tunnel --url http://127.0.0.1:3000
 ```
 
-On Windows, run `start-dev.bat` to start the tunnel and service. Keep both
-windows open. The tunnel window detects the new HTTPS address, waits for public
+On Windows, run `start-dev.bat` to start the tunnel and then start the service
+after a five-second pause. Windows Terminal opens an orange Cloudflare Tunnel
+tab and a blue ClickUp Dev Service tab. Without Windows Terminal, the launcher
+uses separate consoles without tab colors. Keep both tabs or consoles open.
+The tunnel launcher detects the new HTTPS address, waits for public
 `/health` to respond, and updates and reactivates the existing Quick Tunnel
 webhook that matches `CLICKUP_WEBHOOK_SECRET`. It preserves the webhook's scope
-and events and reports success or errors in that window. Create the webhook
+and events and reports success or errors in the tunnel console. Create the webhook
 once before using automatic sync; the launcher never creates or deletes one.
 Use `restart-dev.bat` to restart only the service while keeping the tunnel URL.
 Run `start-dev.bat` only when you need a new tunnel.
