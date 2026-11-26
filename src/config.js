@@ -65,14 +65,6 @@ module.exports = {
       enabled: true,
       futureSprints: 3
     },
-    // Emailed after each daily check; SMTP_USER/SMTP_PASS (and optional SMTP_HOST/PORT/FROM) come from .env.
-    healthEmail: {
-      enabled: true,
-      to: 'john@towpro.io',
-      subject: 'Clickup Webhook Service is healthy',
-      failureSubject: 'Clickup Webhook Service daily check FAILED',
-      timeZone: 'America/New_York'
-    },
     workflowValidation: {
       enabled: true,
       intervalMinutes: 15,

@@ -5,7 +5,6 @@ const webhookRouter = require('./routes/webhook');
 const { logger } = require('./utils/logger');
 const { DailySprintCheck } = require('./services/dailySprintCheck');
 const { reconcileSprints } = require('./services/webhookHandler');
-const { sendHealthEmail } = require('./services/healthEmail');
 const { sprintRouting } = require('./config');
 const { ClickUpClient } = require('./services/clickupClient');
 const { startWorkflowValidation } = require('./services/workflowValidation');
@@ -31,19 +30,12 @@ const server = app.listen(port, () => {
   }
   if (sprintRouting.daily.enabled) {
     const dailyCheck = new DailySprintCheck(async () => {
-      let result;
-      try {
-        result = await reconcileSprints();
-      } catch (error) {
-        await sendHealthEmail(sprintRouting.healthEmail, { error });
-        throw error;
-      }
+      const result = await reconcileSprints();
       logger.info('Daily sprint reconciliation finished', {
         createdSprints: result.sprintCreation.created.map(sprint => sprint.name),
         scanned: result.scanned, evaluated: result.evaluated,
         updated: result.plans.filter(plan => plan.outcome === 'updated').length
       });
-      await sendHealthEmail(sprintRouting.healthEmail, { result });
     }, sprintRouting.daily);
     dailyCheck.start();
     server.on('close', () => dailyCheck.stop());

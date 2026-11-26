@@ -378,45 +378,6 @@ The preview lists planned sprints without creating them. If creation fails, the
 error is logged and backlog reconciliation still runs. Set
 `sprintCreation.enabled` to `false` to turn this off.
 
-### Daily Health Email
-
-After each daily check, the service emails `healthEmail.to` (john@towpro.io)
-with subject **Clickup Webhook Service is healthy** and a summary (tasks
-scanned/updated, sprints created). If the check or sprint creation fails, the
-subject is **Clickup Webhook Service daily check FAILED** and the body includes
-the errors. Email problems are logged and never stop the daily check. No email
-arriving means the service or computer was not running.
-
-It sends through Gmail / Google Workspace SMTP. Add to `.env`:
-
-```env
-SMTP_USER=you@gmail.com
-SMTP_PASS=your-16-character-app-password
-# Optional: SMTP_FROM (defaults to SMTP_USER), SMTP_HOST (smtp.gmail.com), SMTP_PORT (587)
-```
-
-`SMTP_PASS` must be a Google **app password**, not your normal password: turn on
-2-Step Verification for the sending account, then create one at
-https://myaccount.google.com/apppasswords (Google Workspace admins may need to
-allow app passwords). Any other SMTP provider works by setting `SMTP_HOST` and
-`SMTP_PORT`.
-
-Alternatively, use Google OAuth (no app password). When `GMAIL_CLIENT_ID` is
-set, OAuth is used instead of `SMTP_PASS`:
-
-1. In Google Cloud Console, enable the **Gmail API** and create an OAuth client
-   of type **Desktop app** (for a **Web application** client, add the redirect
-   URI `http://localhost:53682/oauth2callback`). On the OAuth consent screen,
-   use **Internal** (Workspace) or publish the app; in **Testing** mode Google
-   expires refresh tokens after 7 days.
-2. Set `SMTP_USER` (the sending Gmail address), `GMAIL_CLIENT_ID`, and
-   `GMAIL_CLIENT_SECRET` in `.env`.
-3. Run `npm run gmail:auth`, sign in as `SMTP_USER`, and allow access. The
-   refresh token is saved to `.env` as `GMAIL_REFRESH_TOKEN`.
-
-Send a test now with `npm run health:email` (uses a read-only preview; nothing
-in ClickUp changes).
-
 ### Acceptance Testing Hand-off
 
 Checking **Ready for acceptance testing** on a sprint task:
