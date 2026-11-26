@@ -8,7 +8,7 @@ const retentionDays = Number(process.env.LOG_RETENTION_DAYS || 30);
 const fileLogging = process.env.LOG_TO_FILE !== 'false' && !process.env.NODE_TEST_CONTEXT;
 let prunedFor = null;
 
-const localDate = (date = new Date()) => date.toLocaleDateString('en-CA');
+const zuluDate = (date = new Date()) => date.toISOString().slice(0, 10);
 
 function prune(today) {
   if (prunedFor === today) return;
@@ -16,14 +16,14 @@ function prune(today) {
   const cutoff = Date.now() - retentionDays * 86400000;
   for (const name of fs.readdirSync(logDir)) {
     const match = /^(\d{4}-\d{2}-\d{2})\.log$/.exec(name);
-    if (match && Date.parse(`${match[1]}T23:59:59`) < cutoff) fs.unlinkSync(path.join(logDir, name));
+    if (match && Date.parse(`${match[1]}T23:59:59Z`) < cutoff) fs.unlinkSync(path.join(logDir, name));
   }
 }
 
 function writeFile(line) {
   if (!fileLogging) return;
   try {
-    const today = localDate();
+    const today = zuluDate();
     fs.mkdirSync(logDir, { recursive: true });
     prune(today);
     fs.appendFileSync(path.join(logDir, `${today}.log`), `${line}\n`);
