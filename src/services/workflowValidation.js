@@ -2,6 +2,7 @@ const { logger } = require('../utils/logger');
 const { numberValue } = require('../utils/fields');
 const { sourceIdOf } = require('./sprintTasks');
 const { planUserStory } = require('./userStory');
+const { mapInBatches } = require('../utils/mapInBatches');
 
 const status = task => task.status?.status?.trim().toLowerCase();
 const home = (task, listId) => String(task.list?.id) === String(listId);
@@ -24,18 +25,19 @@ async function validateWorkflow(clickup, config, now = Date.now()) {
     ...(sprintTasks?.enabled ? [...sprintLists.keys()].map(id => [id, 'sprint']) : [])
   ];
   const copies = new Map();
-  // Read lists serially to limit bursts against ClickUp's per-token rate limit.
-  for (const [id, kind] of lists) {
-    for (const item of await clickup.getListTasks(id)) {
-      if (item.archived || !home(item, id)) continue;
-      const task = typeof item.description === 'string' || typeof item.text_content === 'string' ?
-        item : await clickup.getTask(item.id);
-      if (task.archived || !home(task, id)) continue;
-      const sourceId = sourceIdOf(task);
-      if (!sourceId) continue;
-      if (!copies.has(sourceId)) copies.set(sourceId, { estimation: [], testing: [], sprint: [] });
-      copies.get(sourceId)[kind].push(task);
-    }
+  const pages = await mapInBatches(lists, async ([id, kind]) =>
+    (await clickup.getListTasks(id)).filter(item => !item.archived && home(item, id))
+      .map(item => ({ id, kind, item })));
+  const candidates = await mapInBatches(pages.flat(), async ({ id, kind, item }) => ({
+    id, kind, task: typeof item.description === 'string' || typeof item.text_content === 'string' ?
+      item : await clickup.getTask(item.id)
+  }));
+  for (const { id, kind, task } of candidates) {
+    if (task.archived || !home(task, id)) continue;
+    const sourceId = sourceIdOf(task);
+    if (!sourceId) continue;
+    if (!copies.has(sourceId)) copies.set(sourceId, { estimation: [], testing: [], sprint: [] });
+    copies.get(sourceId)[kind].push(task);
   }
 
   const findings = [];

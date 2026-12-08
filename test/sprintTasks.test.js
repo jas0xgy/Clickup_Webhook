@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { SprintTasks } = require('../src/services/sprintTasks');
 const { ClickUpClient } = require('../src/services/clickupClient');
+const { SprintRouting, buildCatalog } = require('../src/services/sprintRouting');
 
 const config = {
   workspaceId: 'workspace', sprintFolderId: 'folder',
@@ -116,6 +117,71 @@ function fixture() {
   return { manager, client, source, store, writes };
 }
 
+test('rollover moves the same managed item, keeps testing protected, and is repeatable', async () => {
+  const { manager, client, source, store, writes } = fixture();
+  source.status = { status: 'in testing' };
+  source.custom_fields.push({ id: 'assigned', name: 'Assigned Sprint', type: 'short_text', value: 'Sprint One' });
+  client.setCustomFieldValue = async (id, fieldId, value) => {
+    writes.push(['field', id, fieldId, value]);
+    store.get(id).custom_fields.find(field => field.id === fieldId).value = value;
+  };
+  const catalog = buildCatalog([
+    { id: 's1', name: 'Sprint One', start_date: 100, due_date: 199 },
+    { id: 's2', name: 'Sprint Two', start_date: 200, due_date: 299 }
+  ], [], [{ status: 'in testing' }, { status: 'sprint 0' }]);
+  const initial = await manager.prepare(source, catalog.sprints[0], catalog);
+  const created = await manager.apply(initial, catalog);
+  store.get(created.itemId).status = {
+    id: 's1-development', status: 'in development', type: 'custom'
+  };
+  const router = new SprintRouting(client, config, () => 250);
+  router.sprintTasks = manager;
+  writes.length = 0;
+  const getTask = client.getTask;
+  const reads = [];
+  client.getTask = async id => { reads.push(id); return getTask(id); };
+  await router.rolloverTask(source, catalog, true);
+  assert.deepEqual(reads, [created.itemId]);
+  reads.length = 0;
+  const result = await router.rolloverTask(source, catalog, false);
+  assert.equal(result.assignedSprint, 'Sprint Two');
+  assert.equal(source.status.status, 'in testing');
+  assert.equal(source.custom_fields.find(field => field.id === 'assigned').value, 'Sprint Two');
+  assert.equal(store.get(created.itemId).list.id, 's2');
+  assert.equal(store.get(created.itemId).status.status, 'in development');
+  assert.equal(writes.filter(write => write[0] === 'move').length, 1);
+  assert.equal(reads.filter(id => id === created.itemId).length, 3);
+  assert.equal(await router.rolloverTask(source, catalog, true), null);
+});
+
+test('inventory bounds concurrent list and task reads and is reused for the run', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  let listReads = 0;
+  let taskReads = 0;
+  const tracked = async result => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise(resolve => setTimeout(resolve, 1));
+    inFlight--;
+    return result;
+  };
+  const client = {
+    getListTasks: async (id, { archived } = {}) => {
+      listReads++;
+      return tracked(archived ? [] : Array.from({ length: 10 }, (_, index) => ({ id: `${id}-${index}` })));
+    },
+    getTask: async id => { taskReads++; return tracked({ id, description: 'unrelated' }); }
+  };
+  const manager = new SprintTasks(client, config);
+  const catalog = { sprints: Array.from({ length: 5 }, (_, index) => ({ id: `s${index}` })) };
+  assert.equal(await manager.findItem({ id: 'source', linked_tasks: [] }, catalog), null);
+  assert.equal(await manager.findItem({ id: 'other', linked_tasks: [] }, catalog), null);
+  assert.equal(listReads, 10);
+  assert.equal(taskReads, 50);
+  assert.equal(peak, 4);
+});
+
 test('create plan copies the description, points, priority and Item Type/Product/Platform tags without custom fields', async () => {
   const { manager, source, store, writes } = fixture();
   source.custom_fields.push({
@@ -138,6 +204,16 @@ test('create plan copies the description, points, priority and Item Type/Product
   assert.equal(item.list.id, 's1');
   assert.equal(item.status.status, 'ready for development');
   assert.equal(source.linked_tasks[0].link_id, item.id);
+});
+
+test('configured initial status schedules a new item in the ClickUp sprint items status', async () => {
+  const { client, source } = fixture();
+  client.getList = async id => ({ id, statuses: [{ status: 'sprint items' }] });
+  const settings = require('../src/config').sprintRouting.sprintTasks;
+  const manager = new SprintTasks(client, { ...config, sprintTasks: settings });
+  const catalog = newCatalog();
+  const plan = await manager.prepare(source, catalog.sprints[0], catalog);
+  assert.equal(plan.create.status, 'sprint items');
 });
 
 test('Platform resolves option IDs and indexes, skips blank values, and rejects unknown selections', async () => {

@@ -9,7 +9,7 @@ module.exports = {
     completedSprintIds: [],
     sprintTasks: {
       enabled: true,
-      initialStatus: 'backlog'
+      initialStatus: 'sprint items'
     },
     // Checking the sprint checkbox copies the backlog task into the testing List.
     acceptanceTesting: {
@@ -64,6 +64,10 @@ module.exports = {
     sprintCreation: {
       enabled: true,
       futureSprints: 3
+    },
+    // Review --preview-rollover before enabling this policy.
+    sprintRollover: {
+      enabled: true
     },
     workflowValidation: {
       enabled: true,

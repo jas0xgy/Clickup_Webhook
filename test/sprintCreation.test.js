@@ -39,9 +39,15 @@ test('dry runs report the plan without creating; applied runs create and verify 
     createList: async (folderId, list) => {
       created.push([folderId, list]);
       return { id: 'new', start_date: String(list.start_date), due_date: String(list.due_date) };
-    }
+    },
+    getList: async id => ({
+      id, statuses: [' SPRINT ITEMS ', 'testing', 'ready to ship', 'failed testing'].map(status => ({ status }))
+    })
   };
   const config = { sprintFolderId: 'folder', sprintCreation: { enabled: true, futureSprints: 3 },
+    sprintTasks: { enabled: true, initialStatus: 'sprint items' },
+    acceptanceTesting: { enabled: true, sprintStatus: 'testing',
+      sprintCompleteStatus: 'ready to ship', sprintFailedStatus: 'failed testing' },
     daily: { timeZone: 'America/New_York' } };
   const routing = { loadCatalog: async () => catalog() };
   const service = new SprintCreation(clickup, config, routing, () => Date.parse('2026-11-24T15:00:00Z'));
@@ -50,4 +56,63 @@ test('dry runs report the plan without creating; applied runs create and verify 
   const result = await service.ensureFutureSprints();
   assert.deepEqual(result.created, [{ id: 'new', name: 'Sprint 4 (1/4 - 1/17)' }]);
   assert.equal(created[0][0], 'folder');
+});
+
+test('a created List missing required statuses fails with its ID for repair', async () => {
+  const writes = [];
+  const clickup = {
+    createList: async (folderId, list) => {
+      writes.push(list.name);
+      return { id: 'new', start_date: String(list.start_date), due_date: String(list.due_date) };
+    },
+    getList: async () => ({ statuses: [{ status: 'sprint items' }] })
+  };
+  const config = {
+    sprintFolderId: 'folder', sprintCreation: { enabled: true, futureSprints: 3 },
+    sprintTasks: { enabled: true, initialStatus: 'sprint items' },
+    acceptanceTesting: { enabled: true, sprintStatus: 'testing',
+      sprintCompleteStatus: 'ready to ship', sprintFailedStatus: 'failed testing' },
+    daily: { timeZone: 'America/New_York' }
+  };
+  const service = new SprintCreation(clickup, config, { loadCatalog: async () => catalog() },
+    () => Date.parse('2026-11-24T15:00:00Z'));
+  await assert.rejects(service.ensureFutureSprints(),
+    /Sprint List new .*missing required statuses: testing, ready to ship, failed testing/);
+  assert.deepEqual(writes, ['Sprint 4 (1/4 - 1/17)']);
+});
+
+test('missing status metadata on a created List is reported', async () => {
+  const clickup = {
+    createList: async (folderId, list) =>
+      ({ id: 'new', start_date: String(list.start_date), due_date: String(list.due_date) }),
+    getList: async () => ({ id: 'new' })
+  };
+  const config = {
+    sprintFolderId: 'folder', sprintCreation: { enabled: true, futureSprints: 3 },
+    sprintTasks: { enabled: true, initialStatus: 'sprint items' }, daily: { timeZone: 'America/New_York' }
+  };
+  const service = new SprintCreation(clickup, config, { loadCatalog: async () => catalog() },
+    () => Date.parse('2026-11-24T15:00:00Z'));
+  await assert.rejects(service.ensureFutureSprints(), /Sprint List new .*without status metadata/);
+});
+
+test('a missing initial status is reported and an invalid configuration creates no List', async () => {
+  let created = 0;
+  const clickup = {
+    createList: async (folderId, list) => {
+      created += 1;
+      return { id: 'new', start_date: String(list.start_date), due_date: String(list.due_date) };
+    },
+    getList: async () => ({ statuses: [{ status: 'backlog' }] })
+  };
+  const config = {
+    sprintFolderId: 'folder', sprintCreation: { enabled: true, futureSprints: 3 },
+    sprintTasks: { enabled: true, initialStatus: 'sprint items' }, daily: { timeZone: 'America/New_York' }
+  };
+  const service = new SprintCreation(clickup, config, { loadCatalog: async () => catalog() },
+    () => Date.parse('2026-11-24T15:00:00Z'));
+  await assert.rejects(service.ensureFutureSprints(), /missing required statuses: sprint items/);
+  config.sprintTasks.initialStatus = '';
+  await assert.rejects(service.ensureFutureSprints(), /required sprint status is not configured/);
+  assert.equal(created, 1);
 });

@@ -1,111 +1,59 @@
-# Quick Start Guide
+# Quick Start
 
-This guide will get your ClickUp webhook service running in 5 minutes.
+## Configure and run
 
-## Step 1: Install Dependencies (1 minute)
+1. Install Node.js and dependencies:
 
-```bash
-npm install
+   ```powershell
+   npm install
+   ```
+
+2. Set `CLICKUP_API_TOKEN` and `CLICKUP_WEBHOOK_SECRET` in `.env`; optionally
+   set `PORT` (default `3000`) and `NODE_ENV`. Keep credentials private. See
+   [README](./README.md) for credential and webhook setup.
+3. Configure a ClickUp webhook for the relevant **Space**, subscribing to
+   `taskUpdated`. Its endpoint must be publicly reachable over HTTPS:
+   `https://<public-host>/webhook/clickup`. `localhost` is only reachable
+   locally, not by ClickUp. Use the secret returned for that webhook.
+4. Start the service:
+
+   ```powershell
+   npm run dev
+   ```
+
+5. Check `http://localhost:3000/health` locally, adjusting the port if needed.
+   The health endpoint does not confirm webhook delivery or automation success.
+
+On Windows, `start-dev.bat` can start the service and a Cloudflare Quick
+Tunnel and synchronize an existing matching Quick Tunnel webhook; it requires
+`cloudflared` and the existing webhook secret. It does not create the webhook
+or change its scope or event subscriptions. It first stops identified service
+processes and asks before stopping an unidentified port owner. See
+[README](./README.md).
+
+## Verify the workflow
+
+Run `node --test` for tests without ClickUp API calls. For live verification,
+use a disposable Master Backlog task: set a positive Effort Estimate and, once
+it is READY TO SCHEDULE, move it to SPRINT +1. Verify the assignment, dates,
+linked sprint item and logs. See [webhook examples](./WEBHOOK_EXAMPLES.md)
+for details. Requests to the webhook must have a valid signature; arbitrary
+field changes do not mark a task complete.
+
+## Sprint creation and closure
+
+The running service checks daily at 00:05 America/New_York and targets three
+future **ordinary Lists**, in addition to the current List. It rolls eligible
+unfinished managed items out of ended Lists; done/closed items stay. It does
+not mark Lists or native Sprints complete. Preview before applying a missed
+run:
+
+```powershell
+npm run sprints:preview
+npm run sprints:reconcile
 ```
 
-## Step 2: Get Your ClickUp API Token (2 minutes)
-
-1. Visit: https://app.clickup.com/settings/developer
-2. Click "API Tokens"
-3. Click "Generate" 
-4. Copy the token
-
-## Step 3: Configure Environment Variables (1 minute)
-
-Edit the `.env` file and add:
-
-```env
-CLICKUP_API_TOKEN=paste_your_token_here
-CLICKUP_WEBHOOK_SECRET=will_get_this_next
-PORT=3000
-NODE_ENV=development
-```
-
-## Step 4: Set Up Webhook in ClickUp (1 minute)
-
-1. Go to: https://app.clickup.com/settings/integrations
-2. Find "API" or "Developer" section
-3. Click "Webhooks"
-4. Click "Add Webhook"
-5. Set URL to: `http://localhost:3000/webhook/clickup`
-6. Select events:
-   - ✓ Task Updated
-   - ✓ Task Status Updated
-   - ✓ Task Comment Added
-   - ✓ List Updated
-7. ClickUp will show you a **Webhook Secret** - copy it
-8. Paste it into `.env` as `CLICKUP_WEBHOOK_SECRET`
-9. Click "Save"
-
-## Step 5: Start the Service
-
-```bash
-npm run dev
-```
-
-You should see:
-```
-[timestamp] INFO: ClickUp webhook service listening on port 3000
-[timestamp] INFO: Health check: http://localhost:3000/health
-```
-
-## Step 6: Test It Out
-
-1. In ClickUp, create or open a task
-2. Add a custom field or update an existing one
-3. Mark a custom field as "Completed"
-4. Check the terminal - you should see log messages!
-
-## Example: Auto-Complete Task When Field is Marked Done
-
-Scenario: You have a task with a "Review" custom field. When someone marks it as "Completed", the entire task should mark as completed.
-
-1. Create a task in ClickUp
-2. Add a custom field called "Review" (text, checkbox, or select type)
-3. Mark the "Review" field as completed/checked
-4. The service automatically updates the task status to "completed"
-5. Check terminal for confirmation logs
-
-## For Local Testing (No Public Server Yet)
-
-If you don't have a public server, you can use ngrok for local testing:
-
-```bash
-# Install ngrok if you haven't
-npm install -g ngrok
-
-# In another terminal, expose your local server
-ngrok http 3000
-
-# You'll get a URL like: https://abc123.ngrok.io
-# Use https://abc123.ngrok.io/webhook/clickup in ClickUp webhook settings
-```
-
-## Troubleshooting
-
-### Service won't start
-- Check that port 3000 is not in use
-- Verify Node.js is installed: `node --version`
-
-### Not receiving webhooks
-- Verify the webhook URL in ClickUp is correct
-- Check your `.env` file has the right token and secret
-- Look at terminal logs for error messages
-
-### Invalid signature errors
-- Double-check `CLICKUP_WEBHOOK_SECRET` - copy it exactly from ClickUp
-- No spaces or extra characters
-
-## Next Steps
-
-1. Read the full [README.md](./README.md) for more details
-2. Explore the code in `src/` directory
-3. Customize the event handlers in `src/services/webhookHandler.js`
-4. Consider moving to a production server like Heroku, AWS, or DigitalOcean
-
-Happy automating! 🚀
+Inspect the preview's errors and `sprintCreation.error` first. See the
+[sprint lifecycle](./README.md#sprint-configuration-and-completion) and
+[troubleshooting](./TROUBLESHOOTING.md) for prerequisites, limitations and
+recovery.

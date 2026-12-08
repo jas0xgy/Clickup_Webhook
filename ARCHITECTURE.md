@@ -2,57 +2,19 @@
 
 ## System Flow
 
+```text
+ClickUp -- signed POST --> webhook route -- valid --> HTTP 200
+                                  |
+                                  +--> asynchronous event dispatcher
+                                       --> configured workflow rules
+                                       --> ClickUp API v2 / v3
+
+Daily timer or explicit CLI --> sprint creation and reconciliation
+                            --> ClickUp API v2 / v3
 ```
-┌─────────────┐
-│   ClickUp   │
-│  Workspace  │
-└──────┬──────┘
-       │ (Webhook event)
-       │ POST /webhook/clickup
-       ▼
-┌──────────────────────────────────────┐
-│   Node.js Webhook Service            │
-│  ┌────────────────────────────────┐  │
-│  │ 1. Receive Webhook Event       │  │
-│  │    - Validate Signature        │  │
-│  │    - Parse JSON                │  │
-│  └───────────┬────────────────────┘  │
-│              │                       │
-│  ┌───────────▼────────────────────┐  │
-│  │ 2. Route to Handler            │  │
-│  │    - taskUpdated               │  │
-│  │    - taskStatusUpdated         │  │
-│  │    - taskCommentAdded          │  │
-│  │    - listUpdated               │  │
-│  └───────────┬────────────────────┘  │
-│              │                       │
-│  ┌───────────▼────────────────────┐  │
-│  │ 3. Check Custom Fields         │  │
-│  │    - Is field completed?       │  │
-│  │    - Which field changed?      │  │
-│  └───────────┬────────────────────┘  │
-│              │                       │
-│  ┌───────────▼────────────────────┐  │
-│  │ 4. Call ClickUp API            │  │
-│  │    - Update Task Status        │  │
-│  │    - Log Changes               │  │
-│  └───────────┬────────────────────┘  │
-│              │                       │
-│  ┌───────────▼────────────────────┐  │
-│  │ 5. Return 200 OK               │  │
-│  │    (Prevent webhook retry)     │  │
-│  └────────────────────────────────┘  │
-└──────────────────────────────────────┘
-       │
-       │ (ClickUp API calls)
-       ▼
-┌─────────────────────────────┐
-│   ClickUp API v2            │
-│  - Update Task Status       │
-│  - Get Task Details         │
-│  - Fetch Custom Fields      │
-└─────────────────────────────┘
-```
+
+An HTTP 200 acknowledges receipt, not successful automation. Failures after
+acknowledgement are logged; inspect logs and reconcile when needed.
 
 ## Project Structure
 
@@ -64,7 +26,11 @@ clickup-webhook-service/
 │   │   └── webhook.js           # Webhook route handler
 │   ├── services/
 │   │   ├── clickupClient.js     # ClickUp API client
-│   │   └── webhookHandler.js    # Webhook event processing logic
+│   │   ├── webhookHandler.js    # Dispatcher and reconciliation
+│   │   ├── sprintCreation.js   # Future List planning and creation
+│   │   ├── sprintRouting.js    # Backlog scheduling and rollover
+│   │   ├── sprintTasks.js      # Linked sprint item lifecycle
+│   │   └── dailySprintCheck.js # Daily scheduler
 │   └── utils/
 │       ├── logger.js            # Logging utility
 │       └── security.js          # Webhook signature validation
@@ -94,14 +60,16 @@ clickup-webhook-service/
 ### ClickUp Client (services/clickupClient.js)
 - Abstracts ClickUp API v2 calls and the v3 home-List move endpoint
 - Handles authentication with API token
-- Methods: updateTaskStatus, getTask, getCustomField, isFieldCompleted
+- Reads and updates tasks, custom fields and Lists; moves task home Lists via v3
 - Includes error handling and logging
 
 ### Webhook Handler (services/webhookHandler.js)
 - Routes events to specific handlers
-- Implements field change detection
-- Decides when to update task status
-- Currently: Updates task when any custom field is marked as "completed"
+- Serializes task work in-process and dispatches the enabled rules in `src/config.js`
+- Handles status validation, User Story generation, estimation, sprint routing,
+  linked sprint tasks and acceptance testing; arbitrary field completion does
+  not mark a task complete
+- Logs `taskCommentAdded` and `listUpdated` events without running closure
 
 ### Security (utils/security.js)
 - Validates webhook signatures with HMAC-SHA256
@@ -111,38 +79,17 @@ clickup-webhook-service/
 ### Logger (utils/logger.js)
 - Consistent timestamp logging
 - Levels: info, error, warn, debug
-- Debug logs only in development mode
+- Debug messages go to log files even in production; webhook payloads can contain
+  sensitive task data. Restrict access to logs.
 
 ## Event Handling Flow
 
-```
-Webhook Event Received
-    │
-    ├─► Signature Validation
-    │   ├─► Valid ✓
-    │   │   └─► Continue
-    │   └─► Invalid ✗
-    │       └─► Return 401 (Unauthorized)
-    │
-    ├─► Event Type Routing
-    │   ├─► taskUpdated
-    │   │   └─► Check Custom Fields
-    │   │       └─► Is field completed?
-    │   │           ├─► Yes → Update Task Status
-    │   │           └─► No → Log & Continue
-    │   │
-    │   ├─► taskStatusUpdated
-    │   │   └─► Log Status Change
-    │   │
-    │   ├─► taskCommentAdded
-    │   │   └─► Log Comment
-    │   │
-    │   └─► listUpdated
-    │       └─► Log List Update
-    │
-    └─► Return 200 OK
-        (Webhook complete, don't retry)
-```
+1. Validate the signature against the raw body; reject an invalid signature.
+2. Acknowledge a valid request, then dispatch it asynchronously.
+3. `taskUpdated` and `taskStatusUpdated` run applicable configured rules;
+   `taskCommentAdded` and `listUpdated` are logged only.
+4. Rule results and failures are logged. Valid receipt does not imply the
+   downstream ClickUp API calls succeeded.
 
 ## Security Model
 
@@ -153,32 +100,23 @@ Webhook Event Received
 
 2. **API Token Security**
    - Stored in environment variables only
-   - Never exposed in code or logs
+   - Do not put credentials in source code or share them
    - Should be rotated regularly
 
 3. **HTTPS Only (Production)**
    - Use HTTPS URLs for ClickUp webhook settings
    - Protects data in transit
 
-4. **Error Handling**
-   - No sensitive data in error messages
-   - Errors logged but not sent to client
+4. **Logging**
+   - Errors and debug payloads are logged; logs may contain sensitive task data
+   - Post-acknowledgement processing errors cannot be returned to ClickUp
 
 ## Deployment Architecture
 
-```
-Local Development:
-├─ http://localhost:3000
-├─ Direct testing
-└─ Uses ngrok for public access
-
-Production Cloud:
-├─ Heroku: https://your-app.herokuapp.com/webhook/clickup
-├─ AWS Lambda: https://abc123.execute-api.region.amazonaws.com/webhook/clickup
-├─ DigitalOcean App Platform: https://your-app.ondigitalocean.app/webhook/clickup
-├─ Docker Container: Custom domain/IP
-└─ Traditional VPS: Custom domain with reverse proxy
-```
+ClickUp needs a publicly reachable HTTPS endpoint, such as a configured
+reverse proxy or development tunnel. The service is a long-running Node.js
+process; no serverless adapter or turnkey cloud deployment is supplied. The
+daily job only runs while the process is active.
 
 ## Data Flow for Task Status Update
 
@@ -195,7 +133,7 @@ Production Cloud:
    └─ Validates signature
    └─ Serializes work per task and verifies a positive estimate
    └─ Resolves explicit scheduling intent or reconciles the permanent assignment
-   └─ Protects testing/later statuses; reads completion IDs from src/config.js
+   └─ Protects testing/later statuses; reads configured completion IDs
    └─ Calls ClickUp API: setCustomFieldValue / updateTask, only when needed
 
 4. ClickUp API Response
@@ -208,11 +146,15 @@ Production Cloud:
    └─ Notification sent to assignee (if configured)
 ```
 
-The 00:05 America/New_York daily check calls the same sprint reconciliation
-service without scheduling intent, so relative status rollover never reassigns
-tasks to a different sprint. `npm run sprints:preview` uses the same logic without
-writes. Native Complete Sprint must also be recorded by List ID in configuration;
-dates and archive flags are not treated as completion.
+The 00:05 America/New_York daily check and explicit reconciliation first plan
+or create ordinary Lists to maintain three future Lists, then reconcile
+assignments. With rollover enabled, ended Lists are processed by managed
+sprint-task status type: done/closed items stay, unfinished items move forward,
+and unlinked unfinished items are reported for manual review. Neither native
+Sprint completion nor List archiving is performed. When rollover is disabled,
+relative status reconciliation does not reassign unfinished items; manual
+completion IDs remain available. See the [sprint lifecycle](./README.md#sprint-configuration-and-completion)
+for eligibility, errors and recovery.
 
 ### Linked Sprint Item Lifecycle
 
@@ -224,7 +166,7 @@ the plan without calling its applying methods.
 
 Creation uses API v2 with the source name, description, Sprint Points, priority
 (from Backlog Priority), Item Type, Product, and Platform tags, the initial
-`backlog` status (`sprintTasks.initialStatus`), a native task
+`sprint items` status (`sprintTasks.initialStatus`), a native task
 link, and a `Backlog task: <url>` line that doubles as the ownership marker.
 Restoring or moving refreshes the copied description, points, priority, and tags.
 Rescheduling uses API v3 to change the same item's home List. Existing
@@ -234,7 +176,9 @@ Names and the Product tag flow only from backlog to sprint.
 
 Discovery prefers native links and falls back to a per-run inventory of sprint
 Lists, including archived tasks, matched by exact source-ID markers. This also
-recovers creation whose response was lost. Successful writes are checked with
+recovers creation whose response was lost. Inventory reads run in batches of up
+to four; previews can reuse ended-List reads from the same reconciliation.
+Applying sweeps do not reuse that earlier report snapshot. Successful writes are checked with
 fresh task reads. Do not remove ownership markers or clone managed descriptions.
 Ambiguous ownership and incompatible fields/statuses fail explicitly.
 
@@ -284,8 +228,7 @@ Production Requirements:
 ├─ CLICKUP_API_TOKEN: Valid ClickUp API token
 ├─ CLICKUP_WEBHOOK_SECRET: Webhook secret from ClickUp
 ├─ PORT: Usually 443 or 80 (or higher number if behind proxy)
-├─ NODE_ENV: "production"
-└─ Optional: Logging service credentials, database URLs, etc.
+└─ NODE_ENV: "production" (controls console logging)
 ```
 
 For more details, see [README.md](./README.md) and [QUICKSTART.md](./QUICKSTART.md)

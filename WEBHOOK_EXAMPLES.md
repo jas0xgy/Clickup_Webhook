@@ -1,6 +1,8 @@
 # Example Webhook Payloads
 
-This file contains example webhook payloads from ClickUp that you can use for testing.
+These illustrative payloads show event shapes; their IDs are placeholders.
+Sending them to the live service can cause ClickUp writes if they identify a
+real task. Webhook requests must be signed with the configured secret.
 
 ## Example 1: Task Updated (Effort Estimate Changed)
 
@@ -49,19 +51,23 @@ This is what ClickUp sends when a task's status changes:
 }
 ```
 
-ClickUp also sends status changes as `taskUpdated`; the current webhook subscribes
-to that event. A deliberate sprint status move writes the selected sprint name
+ClickUp also sends status changes as `taskUpdated`; subscribe to that event for
+the whole relevant Space. A deliberate sprint status move writes the selected sprint name
 and dates. Moving an assigned task back to NEW BACKLOG instead restores its
 assigned sprint's current relative status.
 Moving to READY TO SCHEDULE instead explicitly clears Assigned Sprint and task
 dates and archives the linked sprint item. Scheduling it again restores that
 same item in the selected sprint with its development status preserved.
 
-Changes to any of the Persona, Goal, Benefit, or Success custom fields also
-refresh the task description using their current values:
+On eligible Master Backlog tasks, changes to Persona, Goal, Benefit, or Success
+can refresh the managed section of the task description when all four values
+are present:
 
 ```text
-Persona Goal Benefit.\r\nSuccess is when Success.
+User Story (managed)
+Persona Goal Benefit.
+Success is when Success.
+End User Story (managed)
 ```
 
 ## Example 3: Task Comment Added
@@ -117,16 +123,18 @@ Leave Assigned Sprint blank and set a positive Effort Estimate. Confirm it
 becomes READY TO SCHEDULE. Move it to SPRINT +1 and check its assignment and
 dates. Move it back to NEW BACKLOG and check it returns to SPRINT +1.
 Scheduling also creates a linked sprint task in the actual next sprint List,
-initially **backlog**, with matching name, the copied
+initially **sprint items**, with matching name, the copied
 description and backlog backlink, Effort Estimate as Sprint Points, Backlog
 Priority as the native priority, and the Item Type (Feature or Bug) and Product
 as tags.
 Change its development status, then reschedule the backlog task to SPRINT +2:
 the same linked task must move Lists and retain its development status.
 
-Run `npm run sprints:preview` for a read-only bulk routing preview. See README
-for explicitly recording completed sprint List IDs; native Complete Sprint
-alone is not detectable through the List API responses used here.
+Run `npm run sprints:preview` for a read-only preview of List creation and
+rollover. Inspect `sprintCreation.error`, planned changes, warnings and errors
+before applying `npm run sprints:reconcile`. With rollover enabled, ended Lists
+need no manual completion IDs; native Complete Sprint alone is not detectable
+through the List API responses used here. See the [sprint lifecycle](./README.md#sprint-configuration-and-completion).
 
 Never disable signature validation. Unsigned requests should return HTTP 401.
 
@@ -169,8 +177,15 @@ node test-webhook.js
 - Positive estimate, no Assigned Sprint: READY TO SCHEDULE.
 - Explicit move to SPRINT 0/+1/+2: resolve and store that sprint's name/dates.
 - Backward move with an existing assignment: restore its relative sprint status.
-- Ended, uncompleted sprint: SPRINT 0, not IN TESTING.
-- Sprint explicitly registered as completed: IN TESTING.
+- Before daily or explicit reconciliation, an ended assignment can remain
+  SPRINT 0; a webhook by itself does not run date-based rollover.
+- With rollover enabled, preview a managed done/closed item in an ended List:
+  the item stays; an unprotected backlog task moves to IN TESTING.
+- Preview an unfinished managed item in an ended List: the same item moves to
+  the current or next active List with its status preserved, and the backlog
+  assignment and dates update. Unlinked unfinished items are reported only.
+- Lists are created as ordinary Lists, not native Sprints; no List is marked
+  done or archived by rollover. Preview does not create Lists or move tasks.
 - Clear Assigned Sprint: clear dates; unprotected tasks become READY TO SCHEDULE.
 - IN TESTING and later stages: preserve status.
 - Zero, blank, negative, or nonnumeric estimate: do not route.

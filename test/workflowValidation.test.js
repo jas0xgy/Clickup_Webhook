@@ -56,3 +56,36 @@ test('report-only scan finds missed stories on recent deployed items and detects
     { taskId: 'testing', issue: 'testing-completion-not-applied' }
   ]);
 });
+
+test('historical validation reads Lists and missing descriptions with bounded concurrency', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  let listReads = 0;
+  let taskReads = 0;
+  const tracked = async result => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise(resolve => setTimeout(resolve, 1));
+    inFlight--;
+    return result;
+  };
+  const archived = Array.from({ length: 6 }, (_, index) => ({ id: `old-${index}`, archived: true }));
+  const result = await validateWorkflow({
+    ...clientFields,
+    getFolderLists: async (id, isArchived) => isArchived ? archived : [],
+    getListTasks: async id => {
+      if (id === config.backlogListId) return [];
+      listReads++;
+      return tracked(id.startsWith('old-') ? [{ id: `${id}-task`, list: { id } }] : []);
+    },
+    getTask: async id => {
+      taskReads++;
+      const listId = id.slice(0, -5);
+      return tracked({ id, list: { id: listId }, description: 'Unlinked task' });
+    }
+  }, config, 0);
+  assert.deepEqual(result, { scanned: 0, findings: [] });
+  assert.equal(listReads, 8);
+  assert.equal(taskReads, 6);
+  assert.equal(peak, 4);
+});

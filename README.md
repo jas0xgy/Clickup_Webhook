@@ -9,14 +9,14 @@ and priority-based Business Value.
 - ✅ Handles ClickUp webhook events (taskUpdated, taskStatusUpdated, taskCommentAdded, listUpdated)
 - ✅ Routes positive-estimate tasks to READY TO SCHEDULE or their assigned sprint
 - ✅ Reconciles sprint routing daily at 00:05 America/New_York
-- ✅ Keeps three future sprints in the Sprint Folder, creating the next sequential sprint as needed
+- ✅ Maintains a target of three future sprint Lists during reconciliation
+- ✅ Rolls unfinished managed sprint items forward after their List ends
 - ✅ Creates linked sprint tasks with descriptions, Sprint Points, and tags
 - ✅ Moves the same linked task when rescheduled, preserving development status
 - ✅ Maps Backlog Priority to Business Value in any task status
 - ✅ ClickUp API integration for reading and updating task data
 - ✅ Comprehensive logging
-- ✅ Error handling and resilience
-- ✅ Ready for local development or cloud deployment
+- ✅ Error logging and reconciliation for recovery
 
 ## Prerequisites
 
@@ -163,6 +163,9 @@ You should get a response like:
    the managed User Story section once all four inputs are available. Text outside
    the section is preserved. Estimation and testing handoffs also check the source
    story before copying it, so they don't depend on a prior field-change webhook.
+   Incomplete inputs, ambiguous section markers, or unavailable formatted
+   description data can prevent the update; check the logs rather than replacing
+   the description manually.
 
 ### Workflow Validation (Report Only)
 
@@ -171,8 +174,9 @@ Backlog tasks and terminal tasks updated within the last seven days. It checks
 story sections and looks for missing, duplicate, or inconsistent managed copies
 in the Estimation, Sprint, and Testing Lists. Search the daily logs for
 `Workflow validation finding`. The scan does not update tasks, archive copies,
-or post comments. Existing estimation and testing error comments are prefixed
-with `[Workflow Agent]` but still attributed to the API token's owner.
+or post comments. List and missing-description reads run in batches of up to
+four. Existing estimation and testing error comments are prefixed with
+`[Workflow Agent]` but still attributed to the API token's owner.
 
 ### Status-Change Validation
 
@@ -221,7 +225,7 @@ is archived. This is different from NEW BACKLOG/AWAITING ESTIMATION, which still
 restore the existing assignment as described below.
 
 **Reconciliation:** Backward moves to NEW BACKLOG or AWAITING ESTIMATION restore
-the status derived from Assigned Sprint:
+the status derived from Assigned Sprint. With List-based rollover disabled:
 
 | Assigned Sprint | Result |
 | --- | --- |
@@ -233,27 +237,31 @@ the status derived from Assigned Sprint:
 | List ID recorded in `completedSprintIds` | IN TESTING |
 
 IN TESTING, READY TO DEPLOY, DEPLOYED, COMPLETE, and done/closed status types
-are protected. Explicitly clearing Assigned Sprint still clears start/due dates
-on a positive-estimate protected task, without moving its status backward.
-Other updates to protected tasks do not change their assignment or dates.
+are protected from ordinary webhook routing. Explicitly clearing Assigned
+Sprint still clears start/due dates on a positive-estimate protected task,
+without moving its status backward. Scheduled rollover is an exception: an
+unfinished item whose backlog task is IN TESTING is reassigned while that
+backlog status remains IN TESTING.
 
 The resolver reads actual List start/end timestamps from Sprint Folder. SPRINT 0
 is the active sprint containing today; before the first sprint or in a gap
 between sprints, it is the next active sprint to start. If every active sprint
 has ended, scheduling fails until upcoming sprint Lists are added. It
-does not parse yearless names, infer completion
+does not parse yearless names, infer native Sprint completion
 from an end date, or interpret archiving as completion. Archived/completed Lists
 remain available to resolve existing assignments but cannot be selected for new
 scheduling. Missing dates, overlapping active dates, missing status labels,
 unknown assignment names, and offsets outside 0/+1/+2 produce explicit errors
 instead of guessed updates.
 
-The daily check preserves Assigned Sprint and advances only its relative status
-and synchronized dates. For example, a task assigned to next sprint advances
+When List-based rollover is disabled, the daily check preserves Assigned Sprint
+and advances only its relative status and synchronized dates. For example, a
+task assigned to next sprint advances
 from SPRINT +1 to SPRINT 0 when that sprint starts; it is not assigned again to a
 new "next sprint." A status already matching an existing assignment also keeps
 that assignment. To replace an overdue, uncompleted SPRINT 0 assignment with
 today's sprint, clear Assigned Sprint first, then move the task into SPRINT 0.
+The optional rollover policy below changes this behavior for ended sprints.
 
 ### Linked Sprint Tasks
 
@@ -271,7 +279,7 @@ For qualifying positive-estimate Master Backlog tasks, scheduling into SPRINT
   Must Have and Workaround Exists → High; Nice to Have → Normal; Minor Impact →
   Low. Blank leaves priority unset; an unmapped option is an error.
 - Does not copy the Product, Platform, Persona, Goal, Benefit, or Success custom fields.
-- Starts new sprint tasks in **backlog** (`sprintTasks.initialStatus` in
+- Starts new sprint tasks in **sprint items** (`sprintTasks.initialStatus` in
   `src/config.js`).
 - Adds a native ClickUp task link and a `Backlog task: <url>` line in the sprint
   task description.
@@ -321,19 +329,53 @@ sprint tasks as well as update backlog routing; review the preview first.
 ### Sprint Configuration and Completion
 
 Non-secret settings live in `src/config.js`: Master Backlog and Sprint Folder
-IDs, `completedSprintIds`, `sprintTasks.enabled`/`initialStatus`, and the daily
-check time/timezone.
+IDs, `completedSprintIds`, `sprintTasks.enabled`/`initialStatus`,
+`sprintCreation`, `sprintRollover`, and the daily check time/timezone.
+
+List-based rollover is enabled in the current configuration. To review its
+effect without changing ClickUp, run:
+
+```bash
+node src/reconcileSprints.js --preview-rollover
+```
+
+The daily check and explicit reconciliation process assigned Lists whose end
+timestamp has passed, including older and archived Lists. This is a task-level
+rollover, not a ClickUp List closure: the service does not mark the List done,
+archive it, or complete a native Sprint.
+
+- A managed sprint item with ClickUp status type `done` or `closed` stays in
+  its original List. Its unprotected backlog task moves to IN TESTING; a
+  protected backlog status stays unchanged. This status change does **not**
+  create a testing copy; the acceptance-testing checkbox hand-off does that.
+  Until a testing copy exists, report-only workflow validation may flag
+  `missing-testing-copy` for that backlog task.
+- An item with type `open`, `unstarted`, or `custom` is unfinished. The same
+  item moves to the current unarchived, uncompleted sprint, or the next one if
+  none is current. Its sprint-task status is preserved; its backlog assignment
+  and dates change. An IN TESTING backlog status remains IN TESTING.
+- Only non-archived Master Backlog tasks with a positive Effort Estimate are
+  eligible. Unlinked unfinished sprint items are reported for manual review,
+  not moved. An ended assignment without a positive estimate, a missing or
+  archived managed item, an unknown status type, an incompatible destination,
+  or an unfinished item paired with a protected status later than IN TESTING
+  is reported as an error.
+
+Completion uses the ClickUp status **type**, not the displayed status name:
+for example, a status named "ready to ship" is unfinished if its type is
+`custom`.
+
+The policy runs only during daily and explicit reconciliation, not immediately
+when a List ends or an individual task webhook arrives. Set
+`sprintRouting.sprintRollover.enabled` to `false` to disable it.
 
 The public API responses inspected here do not expose the native Complete Sprint
-state. Continue using Complete Sprint in ClickUp, then **also record that sprint's
-List ID** in `sprintRouting.completedSprintIds`. Do not add a sprint until it is
-actually completed. Current IDs:
-
-| Sprint | List ID |
-| --- | --- |
-| Sprint 1 (11/16 - 11/29) | `901718155349` |
-| Sprint 2 (11/30 - 12/13) | `901718155350` |
-| Sprint 3 (12/14 - 12/27) | `901718158164` |
+state. With rollover disabled, continue using Complete Sprint in ClickUp, then
+**also record that sprint's List ID** in `sprintRouting.completedSprintIds`.
+Do not add a sprint until it is actually completed. With rollover enabled,
+elapsed Lists are processed automatically and do not require new completed IDs;
+early native completion still cannot be inferred. The configured
+`completedSprintIds` array is currently empty.
 
 Keep historical completed IDs in the array. Keep their sprint Lists in Sprint
 Folder (they may be archived), and avoid renaming assigned sprints: Assigned
@@ -341,15 +383,14 @@ Sprint is resolved by its unique text name. An unknown completed ID stops
 reconciliation so a typo cannot silently mark the wrong sprint completed.
 
 Restart with `rs` in nodemon (or restart `npm start`) after editing configuration.
-Completion is picked up on relevant task changes or the next daily check. To
-preview immediately, without changing any tasks:
+To preview immediately, without changing Lists or tasks:
 
 ```powershell
 npm run sprints:preview
 ```
 
 After reviewing the preview, this command explicitly applies reconciliation to
-all eligible tasks in Master Backlog:
+all eligible tasks in Master Backlog and may create Lists:
 
 ```powershell
 npm run sprints:reconcile
@@ -357,26 +398,50 @@ npm run sprints:reconcile
 
 The daily check runs at 00:05 America/New_York, accounting for daylight saving
 time. It requires the service and computer to remain running. Starting the
-service after the scheduled time does not run an unexpected catch-up bulk
-update; use the commands above for a missed run. A failed daily run is logged,
-not silently retried all day.
+service after the scheduled time does not run a catch-up bulk update; review a
+preview and apply reconciliation for a missed run. A failed daily run is logged,
+not silently retried all day. Rollover is not atomic across ClickUp API calls:
+check errors and review another preview before retrying. Run one service
+instance and avoid overlapping applying sweeps.
 
 ### Automatic Sprint Creation
 
 Before reconciling, the daily check (and `sprints:preview`/`sprints:reconcile`)
-makes sure at least `sprintCreation.futureSprints` (3) unarchived, uncompleted
-sprints start after today. If not, it creates the next sequential sprint Lists in
-the Sprint Folder:
+targets at least `sprintCreation.futureSprints` (3) unarchived, uncompleted
+Lists whose start timestamps are later than the check. The current sprint is
+not counted. If fewer exist, it creates the next sequential sprint Lists in
+the configured Sprint Folder:
 
 - Numbered after the highest existing `Sprint <n>` and named
   `Sprint <n> (M/D - M/D)`.
-- Starting the day after the latest sprint ends, with the same length, from
-  00:00 to 23:59:59 America/New_York (daylight saving handled).
-- New Lists inherit the Sprint Folder's statuses.
+- Starting the day after the latest sprint ends, with the same calendar length,
+  from local midnight through the last millisecond before the following local
+  midnight in America/New_York (daylight saving handled).
+- Requires at least one dated seed List; when more Lists are needed, the latest
+  List must begin with `Sprint <number>`. Planning fails rather than creating
+  more than 10 Lists in one run, including any needed to fill a historical gap.
+- New Lists inherit their ClickUp status configuration. After creation, the service
+  verifies the configured initial sprint-task status and, when acceptance testing
+  is enabled, its sprint hand-off statuses. If validation fails, the List remains
+  in ClickUp and must be fixed there before retrying.
 
-The preview lists planned sprints without creating them. If creation fails, the
-error is logged and backlog reconciliation still runs. Set
-`sprintCreation.enabled` to `false` to turn this off.
+These are regular Lists, not native ClickUp Sprints; native Sprint conversion
+requires a separate ClickUp action. A test of the public List-template API created
+a native Sprint but retained the template's dates despite date-remapping options;
+the public Update List API rejected changes to its Sprint dates. In the
+workspace tested, ClickUp's native automatic Sprint creation required a
+Business upgrade; it is separate from this service's List creation.
+
+The preview lists planned sprints without creating them. Its task reconciliation
+uses the existing List catalog, not the planned Lists, so it may fail if a
+rollover destination does not yet exist. If creation fails, the error is logged
+and returned as `sprintCreation.error` when reconciliation returns; backlog
+reconciliation still runs and the CLI can exit successfully, so inspect that
+field and logs. A task reconciliation error can instead make the CLI fail
+without printing the result JSON; inspect its errors and logs.
+Lists already created are not rolled back. Set `sprintCreation.enabled` to
+`false` to turn creation off. This is a target at each successful check, not an
+uninterrupted guarantee while the service is stopped or an API call fails.
 
 ### Acceptance Testing Hand-off
 
@@ -427,10 +492,10 @@ Moving a Master Backlog task directly from **AWAITING ESTIMATION** back to
 **NEW BACKLOG** deletes its managed copy in Awaiting Estimation instead of
 archiving it. Moving it to **AWAITING ESTIMATION** again creates a fresh copy.
 
-Moving that copy to **estimate ready** with a non-zero Effort Estimate sets the
+Moving that copy to **estimate ready** with a positive Effort Estimate sets the
 Master Backlog task's Effort Estimate to the same value. If the estimate is
-empty or zero, or the backlink is missing, the backlog task is left alone and
-the automation comments on the estimation task (notifying its watchers).
+empty, zero, negative, or nonnumeric, or the backlink is missing, the backlog
+task is left alone and the automation comments on the estimation task.
 
 If multiple active estimation copies point to the same backlog task, the
 service reports their IDs rather than choosing a copy to reuse, delete, or
@@ -512,10 +577,11 @@ For a rule spanning multiple inputs or status changes, omit `sourceField` and
 match all relevant history items in `matchesChange`; verify current field IDs
 in the rule before acting, as the sprint resolver does.
 
-New rules still need their fields on the subscribed List and the appropriate
-ClickUp events enabled on the webhook. The current webhook watches
-`taskUpdated` in Master Backlog only, which also includes status changes. The
-dispatcher additionally supports `taskStatusUpdated` if enabled later.
+New rules still need their fields on the relevant Lists and the appropriate
+ClickUp events enabled on the webhook. Subscribe to `taskUpdated` at Space
+scope to include status and custom-field changes in Master Backlog, sprint,
+estimation, and testing Lists. The dispatcher additionally supports
+`taskStatusUpdated` if subscribed.
 Duplicate status deliveries are reconciled idempotently. There is no durable
 queue, cross-process lock, or atomic transaction across ClickUp API calls.
 Run one service instance; avoid a manual applying sweep while another instance
@@ -540,6 +606,7 @@ The `ClickUpClient` class provides these methods:
 - `getList(listId)` - Fetch List status metadata
 - `getListFields(listId)` - Read available custom fields
 - `getFolderLists(folderId, archived)` - Read active or archived sprint Lists
+- `createList(folderId, list)` - Create an ordinary List in a Folder
 - `getListTasks(listId, { archived })` - Read all task pages, including subtasks and closed tasks
 - `createTask(listId, task)` - Create a task with initial fields and a native link
 - `addTaskLink(taskId, sourceId)` - Add a native task link
@@ -559,15 +626,16 @@ linked task creation/moves/sync/recovery, Business Value mapping, API requests,
 server health, and signature validation.
 These tests do not call the ClickUp API.
 
-For a live test, use a disposable task in Master Backlog. Set its status to
-AWAITING ESTIMATION with Assigned Sprint blank, then set a positive estimate.
-Verify READY TO SCHEDULE. Move it to SPRINT +1 and verify Assigned Sprint and its
+For a live test, use a disposable unprotected task in Master Backlog with
+Assigned Sprint blank. Set a positive estimate and verify READY TO SCHEDULE.
+Moving a task to AWAITING ESTIMATION separately requires the fields described
+under Status-Change Validation. Move the test task to SPRINT +1 and verify Assigned Sprint and its
 dates match the next sprint. Move it backward to NEW BACKLOG and verify it returns
 to SPRINT +1 without changing its assignment. Clear Assigned Sprint and verify
 READY TO SCHEDULE with start/due dates cleared. Use `sprints:preview` to inspect
 bulk results before applying anything. Keep the service and tunnel running.
 
-Check that scheduling creates a linked **backlog** task with the
+Check that scheduling creates a linked **sprint items** task with the
 same name and Product tag in the correct sprint List. Set the sprint task to
 **in development**, then move the backlog task to a different sprint column.
 Verify that the same sprint task moves Lists without losing its development
@@ -632,7 +700,8 @@ All activities are logged with timestamps. Logs include:
 
 Every log line is also appended to a daily file, `logs/YYYY-MM-DD.log`
 (git-ignored). Files include debug lines (full webhook payloads) even when the
-console hides them, and are deleted after 30 days. Each handled task webhook
+console hides them, and are deleted after 30 days. Logs can contain sensitive
+task data; restrict access and redact before sharing. Each handled task webhook
 adds one `AUDIT` line with JSON: event, task ID, user, changes, and every rule
 run with its outcome (`applied`, `skipped`, `flagged`, `failed` + error, ...).
 
@@ -652,14 +721,14 @@ never write log files.
 
 ## Next Steps & Extensions
 
-This basic service can be extended to:
+This service can be extended to:
 
 1. **Database Integration**: Store webhook events and task changes in a database
 2. **User Notifications**: Send Slack/email notifications when tasks are updated
 3. **Custom Logic**: Implement complex business logic based on field changes
-4. **Scheduled Tasks**: Run periodic syncs with ClickUp
+4. **Durable Scheduling**: Recover missed runs without relying on a continuously running process
 5. **Multiple Workspaces**: Handle webhooks from multiple ClickUp workspaces
-6. **Audit Logging**: Track all automatic updates for compliance
+6. **Centralized Audit Storage**: Retain audit logs outside the local filesystem
 
 ## License
 

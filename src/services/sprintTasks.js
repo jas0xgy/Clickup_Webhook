@@ -1,5 +1,6 @@
 const { logger } = require('../utils/logger');
 const { numberValue } = require('../utils/fields');
+const { mapInBatches } = require('../utils/mapInBatches');
 
 const tagField = 'Item Type';
 const tagOptions = new Set(['feature', 'bug']);
@@ -105,17 +106,18 @@ class SprintTasks {
 
   async inventory(catalog) {
     if (!catalog.sprintTaskInventory) {
-      catalog.sprintTaskInventory = Promise.all(catalog.sprints.map(async sprint => {
-        const pages = await Promise.all([
-          this.clickup.getListTasks(sprint.id),
-          this.clickup.getListTasks(sprint.id, { archived: true })
-        ]);
-        return pages.flat();
-      })).then(async pages => {
+      const lists = catalog.sprints.flatMap(sprint => [
+        { id: sprint.id, archived: false },
+        { id: sprint.id, archived: true }
+      ]);
+      catalog.sprintTaskInventory = mapInBatches(lists, ({ id, archived }) =>
+        !archived && catalog.scannedSprintLists?.has(id) ?
+          catalog.scannedSprintLists.get(id) : this.clickup.getListTasks(id, { archived })
+      ).then(async pages => {
         const items = [...new Map(pages.flat().map(item => [item.id, item])).values()];
-        return Promise.all(items.map(item =>
+        return mapInBatches(items, item =>
           typeof item.description === 'string' || typeof item.text_content === 'string' ?
-            item : this.clickup.getTask(item.id)));
+            item : this.clickup.getTask(item.id));
       });
     }
     return catalog.sprintTaskInventory;
@@ -159,8 +161,8 @@ class SprintTasks {
     return item;
   }
 
-  async prepare(source, sprint, catalog, { allowCreate = true } = {}) {
-    const item = await this.findItem(source, catalog);
+  async prepare(source, sprint, catalog, { allowCreate = true, item: discoveredItem } = {}) {
+    const item = discoveredItem === undefined ? await this.findItem(source, catalog) : discoveredItem;
     if (!sprint) {
       return item ? {
         sourceId: source.id, itemId: item.id, listId: String(item.list.id),

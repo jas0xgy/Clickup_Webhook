@@ -1,6 +1,6 @@
 const { logger } = require('../utils/logger');
 const { numberValue } = require('../utils/fields');
-const { SprintTasks } = require('./sprintTasks');
+const { SprintTasks, isManaged, sourceIdOf, linkedIds } = require('./sprintTasks');
 
 const protectedStatuses = new Set(['in testing', 'ready to deploy', 'deployed', 'complete']);
 const sprintOffsets = new Map([['sprint 0', 0], ['sprint +1', 1], ['sprint +2', 2]]);
@@ -125,6 +125,100 @@ class SprintRouting {
     const status = assignedSprintStatus(sprint, catalog, this.now());
     if (!catalog.statuses.includes(status)) throw new Error(`Master Backlog does not have status "${status}"`);
     return { sprint, status };
+  }
+
+  async rolloverTask(task, catalog, dryRun) {
+    const assigned = this.clickup.getCustomField(task, 'Assigned Sprint');
+    if (!assigned?.id || assigned.type !== 'short_text') {
+      throw new Error('Assigned Sprint must be an accessible short_text custom field');
+    }
+    if (isBlank(assigned.value)) return null;
+    if (typeof assigned.value !== 'string') throw new Error('Assigned Sprint contains a non-text value');
+    const previous = findAssignedSprint(catalog, assigned.value);
+    if (!previous) throw new Error(`Assigned Sprint "${assigned.value}" was not found in the Sprint Folder`);
+    if (previous.end >= this.now()) return null;
+    if (!this.sprintTasks) throw new Error('Managed sprint tasks must be enabled for rollover');
+    const item = await this.sprintTasks.findItem(task, catalog);
+    if (!item || item.archived) {
+      throw new Error(`Backlog task ${task.id} has no active managed sprint item; review it before rollover`);
+    }
+    if (String(item.list?.id) !== previous.id) {
+      throw new Error(`Managed sprint item ${item.id} is not in its assigned sprint "${previous.name}"`);
+    }
+    const type = normalize(item.status?.type);
+    if (!['open', 'unstarted', 'custom', 'done', 'closed'].includes(type)) {
+      throw new Error(`Sprint item ${item.id} has an unknown status type; cannot determine rollover`);
+    }
+    const verifyItem = async () => {
+      const current = await this.clickup.getTask(item.id);
+      if (current.archived || String(current.list?.id) !== previous.id ||
+          normalize(current.status?.type) !== type ||
+          statusName(current.status) !== statusName(item.status) ||
+          (item.status?.id && current.status?.id !== item.status.id) ||
+          !isManaged(current, task.id)) {
+        throw new Error(`Sprint item ${item.id} changed during rollover; retry reconciliation`);
+      }
+    };
+    if (type === 'done' || type === 'closed') {
+      const current = statusName(task.status);
+      const target = isProtected(task) ? current : 'in testing';
+      if (!catalog.statuses.includes(target)) throw new Error(`Master Backlog does not have status "${target}"`);
+      const updates = current === target ? {} : { status: target };
+      if (!dryRun && updates.status) {
+        await verifyItem();
+        await this.clickup.updateTask(task.id, updates);
+      }
+      return {
+        taskId: task.id, outcome: updates.status ? (dryRun ? 'planned' : 'updated') : 'unchanged',
+        rollover: 'completed', targetStatus: target, assignedSprint: previous.name, updates
+      };
+    }
+    const current = statusName(task.status);
+    if (isProtected(task) && current !== 'in testing') {
+      throw new Error(`Backlog task ${task.id} is ${current} but its sprint item is not completed; review the conflict`);
+    }
+    const next = catalog.active[currentSprintIndex(catalog, this.now())];
+    const target = isProtected(task) ? current : assignedSprintStatus(next, catalog, this.now());
+    if (!catalog.statuses.includes(target)) throw new Error(`Master Backlog does not have status "${target}"`);
+    const sprintTask = await this.sprintTasks.prepare(task, next, catalog, { allowCreate: false, item });
+    const updates = {
+      start_date: next.start, start_date_time: true,
+      due_date: next.end, due_date_time: true
+    };
+    if (current !== target) updates.status = target;
+    const assignment = { fieldId: assigned.id, value: next.name };
+    if (!dryRun) {
+      await verifyItem();
+      await this.clickup.updateTask(task.id, updates);
+      await this.clickup.setCustomFieldValue(task.id, assigned.id, next.name);
+      await this.sprintTasks.apply(sprintTask, catalog);
+    }
+    return {
+      taskId: task.id, outcome: dryRun ? 'planned' : 'updated', rollover: 'unfinished',
+      previousSprint: previous.name, assignedSprint: next.name, targetStatus: target,
+      updates, assignment, sprintTask
+    };
+  }
+
+  async findUnlinkedEndedTasks(catalog, { dryRun = false } = {}) {
+    const unlinked = [];
+    // Applying sweeps must rediscover inventory rather than reuse an earlier report snapshot.
+    if (dryRun) catalog.scannedSprintLists = new Map();
+    for (const sprint of catalog.sprints.filter(value => value.end < this.now())) {
+      const tasks = await this.clickup.getListTasks(sprint.id);
+      if (dryRun) catalog.scannedSprintLists.set(sprint.id, tasks);
+      for (const listed of tasks) {
+        if (String(listed.list?.id) !== sprint.id || listed.archived) continue;
+        const type = normalize(listed.status?.type);
+        if (type === 'done' || type === 'closed') continue;
+        const item = await this.clickup.getTask(listed.id);
+        const sourceId = sourceIdOf(item);
+        if (!sourceId || !linkedIds(item).includes(sourceId)) {
+          unlinked.push({ taskId: item.id, sprint: sprint.name, status: item.status?.status });
+        }
+      }
+    }
+    return unlinked;
   }
 
   async reconcileTask(task, { changes = [], catalog, dryRun = false } = {}) {
@@ -257,16 +351,42 @@ class SprintRouting {
     return plan;
   }
 
-  async reconcileBacklog({ dryRun = false } = {}) {
+  async reconcileBacklog({ dryRun = false, previewRollover = false } = {}) {
+    if (previewRollover && !dryRun) throw new Error('Rollover preview must be a dry run');
     const catalog = await this.loadCatalog();
     const tasks = await this.clickup.getListTasks(this.config.backlogListId);
+    const rolloverEnabled = this.config.sprintRollover?.enabled || previewRollover;
+    const unlinked = rolloverEnabled ? await this.findUnlinkedEndedTasks(catalog, { dryRun }) : [];
+    for (const item of unlinked) {
+      logger.warn(`Unlinked sprint task ${item.taskId} in "${item.sprint}" requires manual rollover review`);
+    }
     const plans = [];
     const errors = [];
     for (const task of tasks) {
-      if (!this.isEligible(task) || (isProtected(task) && !this.sprintTasks)) continue;
+      if (!this.isEligible(task)) {
+        if (rolloverEnabled && String(task.list?.id) === this.config.backlogListId && !task.archived) {
+          const assigned = this.clickup.getCustomField(task, 'Assigned Sprint')?.value;
+          if (typeof assigned === 'string' && !isBlank(assigned)) {
+            const previous = findAssignedSprint(catalog, assigned);
+            if (previous && previous.end < this.now()) {
+              const error = new Error(`Task ${task.id}: ended sprint assignment is ineligible for rollover; review its estimate`);
+              logger.error(error.message);
+              errors.push(error);
+            }
+          }
+        }
+        continue;
+      }
+      if (isProtected(task) && !this.sprintTasks) continue;
       try {
-        const plan = await this.withTaskLock(task.id, async () =>
-          this.reconcileTask(await this.clickup.getTask(task.id), { catalog, dryRun }));
+        const plan = await this.withTaskLock(task.id, async () => {
+          const current = await this.clickup.getTask(task.id);
+          if (rolloverEnabled) {
+            const rollover = await this.rolloverTask(current, catalog, dryRun);
+            if (rollover) return rollover;
+          }
+          return this.reconcileTask(current, { catalog, dryRun });
+        });
         plans.push(plan);
       } catch (error) {
         logger.error(`Sprint reconciliation failed for task ${task.id}:`, error.message);
@@ -276,7 +396,8 @@ class SprintRouting {
     if (errors.length > 0) {
       throw new AggregateError(errors, `Sprint reconciliation failed for ${errors.length} task(s)`);
     }
-    return { dryRun, scanned: tasks.length, evaluated: plans.length, plans };
+    return { dryRun, scanned: tasks.length, evaluated: plans.length, plans,
+      ...(rolloverEnabled ? { unlinkedSprintTasks: unlinked } : {}) };
   }
 }
 
